@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Starfield Shader (Slow + P/B/R + Varied Stars)</title>
+  <style>
+    html, body { margin:0; height:100%; overflow:hidden; background:#000; }
+    canvas { display:block; width:100%; height:100%; }
+    #err {
+      position:fixed; inset:0; padding:16px;
+      background:rgba(0,0,0,0.92); color:#ffb3b3;
+      font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      white-space:pre-wrap; overflow:auto; display:none;
+    }
+    #hint {
+      position:fixed; left:12px; bottom:12px;
+      color:#fff; opacity:0.65;
+      font:12px/1.2 system-ui, -apple-system, Segoe UI, Roboto, Arial;
+      user-select:none;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="err"></div>
+<div id="hint">If you see black: open DevTools console. Shader compile errors will show here.</div>
+
+<script type="module">
+  import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.161.0/build/three.module.js";
+
+  const canvas = document.getElementById("c");
+  const errBox = document.getElementById("err");
+
+  function showError(text) {
+    errBox.style.display = "block";
+    errBox.textContent = text;
+    console.error(text);
+  }
+
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: false,
+      alpha: false,
+      powerPreference: "high-performance",
+    });
+  } catch (e) {
+    showError("Failed to create WebGLRenderer:\n" + (e?.message ?? String(e)));
+    throw e;
+  }
+
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setClearColor(0x000000, 1);
+
+  // Helpful shader error hook (shows compilation/link logs)
+  renderer.debug.onShaderError = function (gl, program, vs, fs) {
+    const vsLog = gl.getShaderInfoLog(vs) || "";
+    const fsLog = gl.getShaderInfoLog(fs) || "";
+    const vsSrc = gl.getShaderSource(vs) || "";
+    const fsSrc = gl.getShaderSource(fs) || "";
+    showError(
+      "Shader compile/link error\n\nVERTEX LOG:\n" + vsLog +
+      "\n\nFRAGMENT LOG:\n" + fsLog +
+      "\n\n--- Vertex Shader ---\n" + vsSrc +
+      "\n\n--- Fragment Shader ---\n" + fsSrc
+    );
+  };
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const geom = new THREE.PlaneGeometry(2, 2);
+
+  // Noise texture for iChannel0 (replaces Shadertoy multipass buffer)
+  function makeNoiseTexture(size = 512) {
+    const data = new Uint8Array(size * size * 4);
+    for (let i = 0; i < size * size; i++) {
+      const v = (Math.random() * 255) | 0;
+      data[i * 4 + 0] = v;
+      data[i * 4 + 1] = v;
+      data[i * 4 + 2] = v;
+      data[i * 4 + 3] = 255;
+    }
+    const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  const uniforms = {
+    iTime: { value: 0.0 },
+    iResolution: { value: new THREE.Vector3(1, 1, 1) },
+    iChannel0: { value: makeNoiseTexture(512) },
+  };
+
+  const vertexShader = `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = vec4(position, 1.0);
+    }
+  `;
+
+  const fragmentShader = `
+    precision highp float;
+
+    uniform float iTime;
+    uniform vec3 iResolution;
+    uniform sampler2D iChannel0;
+
+    varying vec2 vUv;
+
+    // --- USER REQUESTED CHANGES ---
+    // slower flight
+    const float FLIGHT_SPEED = 2.0;
+
+    const float DRAW_DISTANCE = 60.0; // Lower this to increase framerate
+    const float FADEOUT_DISTANCE = 10.0; // must be < DRAW_DISTANCE
+    const float FIELD_OF_VIEW = 1.05;
+
+    // varied star sizes
+    const float STAR_SIZE_MIN = 0.18;
+    const float STAR_SIZE_MAX = 0.95;
+    const float STAR_CORE_RATIO = 0.14;
+
+    const float CLUSTER_SCALE = 0.02;
+    const float STAR_THRESHOLD = 0.775;
+
+    const float BLACK_HOLE_CORE_RADIUS = 0.2;
+    const float BLACK_HOLE_THRESHOLD = 0.9995;
+    const float BLACK_HOLE_DISTORTION = 0.03;
+
+    // http://lolengine.net/blog/2013/07/27/rgb-to-hsv-in-glsl
+    vec3 hsv2rgb(vec3 c) {
+        vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+        vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+        return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+    }
+
+    // https://stackoverflow.com/questions/4200224/random-noise-functions-for-glsl
+    float rand(vec2 co){
+        return fract(sin(dot(co.xy ,vec2(12.9898, 78.233))) * 43758.5453);
+    }
+
+    // Hue cycle limited to Purple -> Blue -> Red -> Purple
+    // (Hue in 0..1: red=0.0, blue=240/360≈0.666..., purple=300/360≈0.833...)
+    float pbrHue(float t) {
+      float a = 0.8333333; // purple
+      float b = 0.6666667; // blue
+      float c = 0.0;       // red
+      float x = fract(t) * 3.0;
+      if (x < 1.0) return mix(a, b, x);
+      if (x < 2.0) return mix(b, c, x - 1.0);
+      return mix(c, a, x - 2.0);
+    }
+
+    vec3 getRayDirection(vec2 fragCoord, vec3 cameraDirection) {
+        vec2 uv = fragCoord.xy / iResolution.xy;
+
+        const float screenWidth = 1.0;
+        float originToScreen = screenWidth / 2.0 / tan(FIELD_OF_VIEW / 2.0);
+
+        vec3 screenCenter = originToScreen * cameraDirection;
+        vec3 baseX = normalize(cross(screenCenter, vec3(0.0, -1.0, 0.0)));
+        vec3 baseY = normalize(cross(screenCenter, baseX));
+
+        return normalize(screenCenter
+          + (uv.x - 0.5) * baseX
+          + (uv.y - 0.5) * iResolution.y / iResolution.x * baseY);
+    }
+
+    float getDistance(ivec3 chunkPath, vec3 localStart, vec3 localPosition) {
+        return length(vec3(chunkPath) + localPosition - localStart);
+    }
+
+    void move(inout vec3 localPosition, vec3 rayDirection, vec3 directionBound) {
+        vec3 directionSign = sign(rayDirection);
+        // avoid division by 0
+        vec3 denom = max(abs(rayDirection), vec3(1e-6));
+        vec3 amountVector = (directionBound - directionSign * localPosition) / denom;
+
+        float amount = min(amountVector.x, min(amountVector.y, amountVector.z));
+        localPosition += amount * rayDirection;
+    }
+
+    // Makes sure each component of localPosition is within [0..1] by stepping chunk coords
+    void moveInsideBox(inout vec3 localPosition, inout ivec3 chunk, vec3 directionSign, vec3 directionBound) {
+        const float eps = 0.0000001;
+        if (localPosition.x * directionSign.x >= directionBound.x - eps) {
+            localPosition.x -= directionSign.x;
+            chunk.x += int(directionSign.x);
+        } else if (localPosition.y * directionSign.y >= directionBound.y - eps) {
+            localPosition.y -= directionSign.y;
+            chunk.y += int(directionSign.y);
+        } else if (localPosition.z * directionSign.z >= directionBound.z - eps) {
+            localPosition.z -= directionSign.z;
+            chunk.z += int(directionSign.z);
+        }
+    }
+
+    bool hasStar(ivec3 chunk) {
+        float a = texture2D(iChannel0, mod(CLUSTER_SCALE * (vec2(chunk.xy) + vec2(chunk.zx)) + vec2(0.724, 0.111), 1.0)).r;
+        float b = texture2D(iChannel0, mod(CLUSTER_SCALE * (vec2(chunk.xz) + vec2(chunk.zy)) + vec2(0.333, 0.777), 1.0)).r;
+        return a > STAR_THRESHOLD && b > STAR_THRESHOLD;
+    }
+
+    bool hasBlackHole(ivec3 chunk) {
+        return rand(0.0001 * vec2(chunk.xy) + 0.002 * vec2(chunk.yz)) > BLACK_HOLE_THRESHOLD;
+    }
+
+    // varied star sizes per chunk (many small, few large)
+    float starSizeForChunk(ivec3 chunk) {
+        float seed = rand(vec2(float(chunk.x) * 12.7 + float(chunk.z) * 3.1,
+                               float(chunk.y) *  9.2 + float(chunk.x) * 1.7));
+        return mix(STAR_SIZE_MIN, STAR_SIZE_MAX, pow(seed, 3.0));
+    }
+
+    vec3 getStarToRayVector(vec3 rayBase, vec3 rayDirection, vec3 starPosition) {
+        float r = (dot(rayDirection, starPosition) - dot(rayDirection, rayBase)) / dot(rayDirection, rayDirection);
+        vec3 pointOnRay = rayBase + r * rayDirection;
+        return pointOnRay - starPosition;
+    }
+
+    vec3 getStarPosition(ivec3 chunk, float starSize) {
+        // guard divisions (some chunks have 0 in component)
+        float cx = float(chunk.x);
+        float cy = float(chunk.y);
+        float cz = float(chunk.z);
+        float ay = max(1.0, abs(cy));
+        float az = max(1.0, abs(cz));
+        float ax = max(1.0, abs(cx));
+
+        vec3 position = abs(vec3(
+          rand(vec2(cx / ay + 0.24, cy / az + 0.66)),
+          rand(vec2(cx / az + 0.73, cz / ay + 0.45)),
+          rand(vec2(cy / ax + 0.12, cy / az + 0.76))
+        ));
+
+        return starSize * vec3(1.0) + (1.0 - 2.0 * starSize) * position;
+    }
+
+    vec4 getNebulaColor(vec3 globalPosition, vec3 rayDirection) {
+        vec3 color = vec3(0.0);
+        float spaceLeft = 1.0;
+
+        const float layerDistance = 10.0;
+        const int steps = 4;
+
+        // clamp z to avoid exploding division
+        float rz = (abs(rayDirection.z) < 1e-4) ? (sign(rayDirection.z) * 1e-4) : rayDirection.z;
+
+        for (int i = 0; i <= steps; i++) {
+            vec3 noiseeval = globalPosition + rayDirection *
+              ((1.0 - fract(globalPosition.z / layerDistance) + float(i)) * layerDistance / rz);
+            noiseeval.xy += noiseeval.z;
+
+            float value = 0.06 * texture2D(iChannel0, fract(noiseeval.xy / 60.0)).r;
+
+            if (i == 0) value *= 1.0 - fract(globalPosition.z / layerDistance);
+            else if (i == steps) value *= fract(globalPosition.z / layerDistance);
+
+            // purple -> blue -> red drift, slower
+            float t = (noiseeval.z / layerDistance) * 0.015 + iTime * 0.03;
+            float hue = pbrHue(t);
+
+            color += spaceLeft * hsv2rgb(vec3(hue, 1.0, value));
+            spaceLeft = max(0.0, spaceLeft - value * 2.0);
+        }
+        return vec4(color, 1.0);
+    }
+
+    vec4 getStarGlowColor(float starDistance, float angle, float hue) {
+        float progress = 1.0 - starDistance;
+        return vec4(hsv2rgb(vec3(hue, 0.3, 1.0)),
+                    0.4 * pow(progress, 2.0) * mix(pow(abs(sin(angle * 2.5)), 8.0), 1.0, progress));
+    }
+
+    float atan2v(vec2 value) {
+        if (value.x > 0.0) return atan(value.y / value.x);
+        else if (value.x == 0.0) return 3.141592 * 0.5 * sign(value.y);
+        else if (value.y >= 0.0) return atan(value.y / value.x) + 3.141592;
+        else return atan(value.y / value.x) - 3.141592;
+    }
+
+    vec3 getStarColor(vec3 starSurfaceLocation, float seed, float viewDistance) {
+        const float DISTANCE_FAR = 20.0;
+        const float DISTANCE_NEAR = 15.0;
+
+        if (viewDistance > DISTANCE_FAR) {
+            return vec3(1.0);
+        }
+
+        float fadeToWhite = max(0.0, (viewDistance - DISTANCE_NEAR) / (DISTANCE_FAR - DISTANCE_NEAR));
+
+        vec3 coordinate = vec3(acos(starSurfaceLocation.y), atan2v(starSurfaceLocation.xz), seed);
+        float progress = pow(texture2D(iChannel0, fract(0.3 * coordinate.xy + seed * vec2(1.1))).r, 4.0);
+
+        return mix(mix(vec3(1.0, 0.98, 0.9), vec3(1.0, 0.627, 0.01), progress), vec3(1.0), fadeToWhite);
+    }
+
+    vec4 blendColors(vec4 front, vec4 back) {
+        return vec4(mix(back.rgb, front.rgb, front.a / (front.a + back.a)),
+                    front.a + back.a - front.a * back.a);
+    }
+
+    void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+        vec3 movementDirection = normalize(vec3(0.01, 0.0, 1.0));
+
+        vec3 rayDirection = getRayDirection(fragCoord, movementDirection);
+        vec3 directionSign = sign(rayDirection);
+        vec3 directionBound = vec3(0.5) + 0.5 * directionSign;
+
+        vec3 globalPosition = vec3(3.14159, 3.14159, 0.0) + (iTime + 1000.0) * FLIGHT_SPEED * movementDirection;
+        ivec3 chunk = ivec3(globalPosition);
+        vec3 localPosition = mod(globalPosition, 1.0);
+        moveInsideBox(localPosition, chunk, directionSign, directionBound);
+
+        ivec3 startChunk = chunk;
+        vec3 localStart = localPosition;
+
+        fragColor = vec4(0.0);
+
+        for (int i = 0; i < 200; i++) {
+            move(localPosition, rayDirection, directionBound);
+            moveInsideBox(localPosition, chunk, directionSign, directionBound);
+
+            if (hasStar(chunk)) {
+                float starSize = starSizeForChunk(chunk);
+                float coreSize = starSize * STAR_CORE_RATIO;
+
+                vec3 starPosition = getStarPosition(chunk, 0.5 * starSize);
+                float currentDistance = getDistance(chunk - startChunk, localStart, starPosition);
+
+                vec3 starToRayVector = getStarToRayVector(localPosition, rayDirection, starPosition);
+                float distanceToStar = length(starToRayVector) * 2.0;
+
+                if (distanceToStar < starSize) {
+                    float starMaxBrightness = clamp((DRAW_DISTANCE - currentDistance) / FADEOUT_DISTANCE, 0.001, 1.0);
+
+                    float starColorSeed = (float(chunk.x) + 13.0 * float(chunk.y) + 7.0 * float(chunk.z)) * 0.00453;
+
+                    if (distanceToStar < coreSize) {
+                        vec3 starSurfaceVector = normalize(
+                            starToRayVector + rayDirection * sqrt(coreSize * coreSize - distanceToStar * distanceToStar)
+                        );
+
+                        fragColor = blendColors(fragColor, vec4(getStarColor(starSurfaceVector, starColorSeed, currentDistance), starMaxBrightness));
+                        break;
+                    } else {
+                        float localStarDistance = ((distanceToStar / starSize) - STAR_CORE_RATIO) / (1.0 - STAR_CORE_RATIO);
+                        vec4 glowColor = getStarGlowColor(localStarDistance, atan2v(starToRayVector.xy), starColorSeed);
+                        glowColor.a *= starMaxBrightness;
+                        fragColor = blendColors(fragColor, glowColor);
+                    }
+                }
+            } else if (hasBlackHole(chunk)) {
+                const vec3 blackHolePosition = vec3(0.5);
+                float currentDistance = getDistance(chunk - startChunk, localStart, blackHolePosition);
+                float fadeout = min(1.0, (DRAW_DISTANCE - currentDistance) / FADEOUT_DISTANCE);
+
+                vec3 coreToRayVector = getStarToRayVector(localPosition, rayDirection, blackHolePosition);
+                float distanceToCore = length(coreToRayVector);
+
+                if (distanceToCore < BLACK_HOLE_CORE_RADIUS * 0.5) {
+                    fragColor = blendColors(fragColor, vec4(vec3(0.0), fadeout));
+                    break;
+                } else if (distanceToCore < 0.5) {
+                    rayDirection = normalize(rayDirection - fadeout *
+                      (BLACK_HOLE_DISTORTION / distanceToCore - BLACK_HOLE_DISTORTION / 0.5) *
+                      coreToRayVector / distanceToCore
+                    );
+                }
+            }
+
+            if (length(vec3(chunk - startChunk)) > DRAW_DISTANCE) {
+                break;
+            }
+        }
+
+        if (fragColor.a < 1.0) {
+            fragColor = blendColors(fragColor, getNebulaColor(globalPosition, rayDirection));
+        }
+    }
+
+    void main() {
+      vec2 fragCoord = vUv * iResolution.xy;
+      vec4 col;
+      mainImage(col, fragCoord);
+      gl_FragColor = vec4(col.rgb, 1.0);
+    }
+  `;
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader,
+    fragmentShader,
+    depthTest: false,
+    depthWrite: false,
+  });
+
+  const mesh = new THREE.Mesh(geom, mat);
+  scene.add(mesh);
+
+  function resize() {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    renderer.setSize(w, h, false);
+    uniforms.iResolution.value.set(renderer.domElement.width, renderer.domElement.height, 1);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const start = performance.now();
+  function tick(now) {
+    uniforms.iTime.value = (now - start) / 1000;
+    renderer.render(scene, camera);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>
